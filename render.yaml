@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: telegram-membership-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m bot.services.migration_alert && python -m bot.main
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: BOT_MODE
+        value: webhook
+      - key: HEALTH_CHECK_ENABLED
+        value: "true"
+      - key: ADMIN_ALERTS_ENABLED
+        value: "true"
+      - key: ADMIN_ALERT_COOLDOWN
+        value: "300"
+      - key: MESSAGE_RETENTION_DAYS
+        value: "30"
+      - key: BOT_TOKEN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: LOG_GROUP_ID
+        sync: false
+      - key: FORCE_JOIN_CHATS_JSON
+        sync: false
+      - key: WEBHOOK_URL
+        sync: false
+      - key: WEBHOOK_SECRET_TOKEN
+        generateValue: true
