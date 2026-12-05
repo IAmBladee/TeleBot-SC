@@ -171,6 +171,36 @@ def test_alembic_0003_reconciles_partial_0002_state(tmp_path, monkeypatch):
     sync_engine.dispose()
 
 
+def test_alembic_0004_repairs_legacy_users_missing_is_admin(tmp_path, monkeypatch):
+    """If an older users table lacked is_admin, 0004 adds it safely."""
+    db_file = tmp_path / "legacy_users.db"
+    async_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    sync_url = f"sqlite:///{db_file.as_posix()}"
+
+    monkeypatch.setenv("BOT_TOKEN", "123:TEST")
+    monkeypatch.setenv("DATABASE_URL", async_url)
+    config.reload_config()
+
+    sync_engine = create_engine(sync_url)
+    with sync_engine.begin() as conn:
+        conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0003')"))
+        conn.execute(
+            text(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, telegram_id BIGINT NOT NULL UNIQUE, "
+                "username VARCHAR(255), first_name VARCHAR(255), is_banned BOOLEAN NOT NULL DEFAULT 0)"
+            )
+        )
+
+    alembic_cfg = AlembicConfig("alembic.ini")
+    command.upgrade(alembic_cfg, "head")
+
+    with sync_engine.connect() as conn:
+        cols = {r[1] for r in conn.execute(text("PRAGMA table_info(users)")).fetchall()}
+        assert {"is_admin", "joined_at", "last_active_at"} <= cols
+    sync_engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_maintenance_mode_blocks_users_allows_admins(db_env, fake_bot):
     admin_ctx = make_context(fake_bot, args=["on"])
