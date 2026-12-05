@@ -13,6 +13,7 @@ Implements the mandatory entry flow:
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 
@@ -88,17 +89,22 @@ async def _grant_access(
             await context.bot.send_message(chat_id=chat_id, text=err_msg)
         return
 
+    tasks = []
     if reply_target is not None:
-        await reply_target.reply_text(welcome_message)
+        tasks.append(reply_target.reply_text(welcome_message))
     elif chat_id is not None:
-        await context.bot.send_message(chat_id=chat_id, text=welcome_message)
+        tasks.append(context.bot.send_message(chat_id=chat_id, text=welcome_message))
 
     if created:
         safe_username = html.escape(user.username) if user.username else "N/A"
-        await log_event(
-            context.bot,
-            f"🆕 <b>New User</b>\n\nUsername: @{safe_username}\nID: <code>{user.id}</code>",
+        tasks.append(
+            log_event(
+                context.bot,
+                f"🆕 <b>New User</b>\n\nUsername: @{safe_username}\nID: <code>{user.id}</code>",
+            )
         )
+    if tasks:
+        await asyncio.gather(*tasks)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

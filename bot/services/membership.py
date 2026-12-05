@@ -7,12 +7,13 @@ Centralizes all mandatory channel/group membership verification using:
 1. Real-time `chat_member` updates (`handle_chat_member_update`).
 2. Real-time `chat_join_request` updates (`handle_chat_join_request`) for
    private channels/groups that require admin approval.
-3. Fresh `getChatMember` API checks (`verify_membership`) with short-lived caching
-   and strict separation between actual non-membership and transient API errors.
+3. Fresh `getChatMember` API checks (`verify_membership`) executed in parallel
+   with zero-DB fast path when short-lived cache is valid.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -101,7 +102,7 @@ def _is_non_member_bad_request(exc: BadRequest) -> bool:
 async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Handle `chat_member` updates for mandatory channels/groups.
-    Immediately persists status changes and invalidates cached eligibility.
+    Immediately persists status changes and updates cached eligibility.
     """
     cmu = update.chat_member
     if cmu is None:
@@ -204,11 +205,6 @@ async def verify_membership(
     """
     Verify that `user_id` has joined (or sent a join request when
     ALLOW_JOIN_REQUESTS is enabled) for every FORCE_JOIN_CHATS entry.
-
-    - Admins are always exempt.
-    - Uses short-lived cache only when `force_refresh=False` AND all required
-      chats are cached as eligible within `MEMBERSHIP_CACHE_TTL`.
-    - Never overwrites persisted DB membership as non-member on transient API errors.
     """
     if user_id in config.ADMIN_IDS:
         return MembershipCheckResult(is_allowed=True)
@@ -220,18 +216,7 @@ async def verify_membership(
     ttl = config.MEMBERSHIP_CACHE_TTL
     now_mono = time.monotonic()
 
-    # Read DB memberships so we know about pending join_requests and persisted state
-    db_map: dict = {}
-    try:
-        db_map = await crud.get_user_membership_map(user_id)
-    except Exception as exc:
-        logger.warning(
-            "Could not read DB memberships for user=%s: %s",
-            user_id,
-            config.sanitize_secrets(str(exc)),
-        )
-
-    # Check if we have fresh positive cache for every required chat
+    # Fast path: zero DB queries and zero API calls if in-memory cache is warm and valid
     if not force_refresh and ttl > 0:
         all_cached_valid = True
         for chat in chats:
@@ -243,40 +228,61 @@ async def verify_membership(
         if all_cached_valid:
             return MembershipCheckResult(is_allowed=True)
 
-        # Fallback to persisted DB state if memory cache missed (e.g., after restart)
-        if db_map:
-            now_dt = datetime.now(timezone.utc)
-            db_all_valid = True
+    # Read persisted DB memberships once (needed for restart fallback and join_requested checks)
+    db_map: dict = {}
+    try:
+        db_map = await crud.get_user_membership_map(user_id)
+    except Exception as exc:
+        logger.warning(
+            "Could not read DB memberships for user=%s: %s",
+            user_id,
+            config.sanitize_secrets(str(exc)),
+        )
+
+    if not force_refresh and ttl > 0 and db_map:
+        now_dt = datetime.now(timezone.utc)
+        db_all_valid = True
+        for chat in chats:
+            chat_key = crud.normalize_chat_id(chat["chat_id"])
+            row = db_map.get(chat_key)
+            if (
+                row is None
+                or not _is_row_eligible(row.is_member, row.status)
+                or row.last_verified_at is None
+            ):
+                db_all_valid = False
+                break
+            verified_at = row.last_verified_at
+            if verified_at.tzinfo is None:
+                verified_at = verified_at.replace(tzinfo=timezone.utc)
+            if (now_dt - verified_at).total_seconds() > ttl:
+                db_all_valid = False
+                break
+        if db_all_valid:
             for chat in chats:
                 chat_key = crud.normalize_chat_id(chat["chat_id"])
-                row = db_map.get(chat_key)
-                if (
-                    row is None
-                    or not _is_row_eligible(row.is_member, row.status)
-                    or row.last_verified_at is None
-                ):
-                    db_all_valid = False
-                    break
-                verified_at = row.last_verified_at
-                if verified_at.tzinfo is None:
-                    verified_at = verified_at.replace(tzinfo=timezone.utc)
-                if (now_dt - verified_at).total_seconds() > ttl:
-                    db_all_valid = False
-                    break
-            if db_all_valid:
-                for chat in chats:
-                    chat_key = crud.normalize_chat_id(chat["chat_id"])
-                    row = db_map[chat_key]
-                    _membership_cache[(user_id, chat_key)] = (True, row.status, now_mono)
-                return MembershipCheckResult(is_allowed=True)
+                row = db_map[chat_key]
+                _membership_cache[(user_id, chat_key)] = (True, row.status, now_mono)
+            return MembershipCheckResult(is_allowed=True)
 
-    # Fresh verification via Telegram getChatMember API
+    # Parallel fresh verification via Telegram getChatMember API
+    now_dt = datetime.now(timezone.utc)
+
+    async def _check_one(chat: dict):
+        try:
+            member = await bot.get_chat_member(chat_id=chat["chat_id"], user_id=user_id)
+            return chat, member, None
+        except Exception as exc:
+            return chat, None, exc
+
+    results = await asyncio.gather(*(_check_one(chat) for chat in chats))
+
     unjoined: list[dict] = []
     api_unavailable = False
-    now_dt = datetime.now(timezone.utc)
     any_api_success = False
+    db_updates: list[dict] = []
 
-    for chat in chats:
+    for chat, member, exc in results:
         chat_key = crud.normalize_chat_id(chat["chat_id"])
         existing_row = db_map.get(chat_key)
         cached_entry = _membership_cache.get((user_id, chat_key))
@@ -288,63 +294,53 @@ async def verify_membership(
             )
         )
 
-        try:
-            member = await bot.get_chat_member(chat_id=chat["chat_id"], user_id=user_id)
+        if exc is None and member is not None:
             any_api_success = True
             is_member, status = is_valid_member_status(member)
 
-            # If user is not yet approved (status == "left") but already sent a join request,
-            # keep them eligible under "join_requested". Kicked/banned explicitly revokes access.
             if not is_member and status == "left" and has_pending_request:
                 _membership_cache[(user_id, chat_key)] = (True, JOIN_REQUESTED_STATUS, time.monotonic())
-                try:
-                    await crud.upsert_user_membership(
-                        user_id=user_id,
-                        chat_id=chat_key,
-                        status=JOIN_REQUESTED_STATUS,
-                        is_member=False,
-                        verified_at=now_dt,
-                    )
-                except Exception:
-                    pass
+                db_updates.append(
+                    {
+                        "user_id": user_id,
+                        "chat_id": chat_key,
+                        "status": JOIN_REQUESTED_STATUS,
+                        "is_member": False,
+                        "verified_at": now_dt,
+                    }
+                )
                 continue
 
             _membership_cache[(user_id, chat_key)] = (is_member, status, time.monotonic())
-            try:
-                await crud.upsert_user_membership(
-                    user_id=user_id,
-                    chat_id=chat_key,
-                    status=status,
-                    is_member=is_member,
-                    verified_at=now_dt,
-                )
-            except Exception as db_exc:
-                logger.warning(
-                    "Failed to persist membership verification for user=%s chat=%s: %s",
-                    user_id,
-                    chat_key,
-                    config.sanitize_secrets(str(db_exc)),
-                )
+            db_updates.append(
+                {
+                    "user_id": user_id,
+                    "chat_id": chat_key,
+                    "status": status,
+                    "is_member": is_member,
+                    "verified_at": now_dt,
+                }
+            )
             if not is_member:
                 unjoined.append(chat)
+            continue
 
-        except BadRequest as exc:
+        if isinstance(exc, BadRequest):
             if _is_non_member_bad_request(exc):
                 any_api_success = True
                 if has_pending_request:
                     _membership_cache[(user_id, chat_key)] = (True, JOIN_REQUESTED_STATUS, time.monotonic())
                     continue
                 _membership_cache[(user_id, chat_key)] = (False, "left", time.monotonic())
-                try:
-                    await crud.upsert_user_membership(
-                        user_id=user_id,
-                        chat_id=chat_key,
-                        status="left",
-                        is_member=False,
-                        verified_at=now_dt,
-                    )
-                except Exception:
-                    pass
+                db_updates.append(
+                    {
+                        "user_id": user_id,
+                        "chat_id": chat_key,
+                        "status": "left",
+                        "is_member": False,
+                        "verified_at": now_dt,
+                    }
+                )
                 unjoined.append(chat)
             else:
                 api_unavailable = True
@@ -359,8 +355,7 @@ async def verify_membership(
                     extra_fields={"Chat": chat_key},
                     deduplicate_while_active=False,
                 )
-
-        except Forbidden as exc:
+        elif isinstance(exc, Forbidden):
             api_unavailable = True
             await monitor.report(
                 Severity.CRITICAL,
@@ -373,8 +368,7 @@ async def verify_membership(
                 extra_fields={"Chat": chat_key},
                 deduplicate_while_active=False,
             )
-
-        except (TimedOut, NetworkError, RetryAfter) as exc:
+        elif isinstance(exc, (TimedOut, NetworkError, RetryAfter)):
             api_unavailable = True
             await monitor.report(
                 Severity.WARNING,
@@ -387,8 +381,7 @@ async def verify_membership(
                 incident_key="telegram:api:get_chat_member",
                 deduplicate_while_active=True,
             )
-
-        except TelegramError as exc:
+        elif isinstance(exc, TelegramError):
             api_unavailable = True
             await monitor.report(
                 Severity.WARNING,
@@ -398,6 +391,16 @@ async def verify_membership(
                 title="MEMBERSHIP VERIFICATION API ERROR",
                 impact="Temporary failure verifying channel membership.",
                 action="Preserving stored membership status; user asked to retry.",
+            )
+
+    if db_updates:
+        try:
+            await crud.upsert_user_memberships_batch(db_updates)
+        except Exception as db_exc:
+            logger.warning(
+                "Failed to persist membership verification batch for user=%s: %s",
+                user_id,
+                config.sanitize_secrets(str(db_exc)),
             )
 
     if any_api_success and not api_unavailable:

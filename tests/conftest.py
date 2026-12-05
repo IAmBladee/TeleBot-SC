@@ -9,7 +9,7 @@ import pytest
 import pytest_asyncio
 
 from bot import config
-from bot.database import models, session
+from bot.database import crud, models, session
 from bot.services.membership import clear_membership_cache
 from bot.services.monitoring import monitor, on_db_failure_hook, on_db_recovery_hook
 from bot.utils.antispam import reset_rate_limiter
@@ -41,6 +41,7 @@ async def db_env(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTI_SPAM_WINDOW", "60")
 
     config.reload_config()
+    crud.clear_crud_caches()
     clear_membership_cache()
     reset_rate_limiter()
     monitor.reset()
@@ -56,6 +57,7 @@ async def db_env(tmp_path, monkeypatch):
     await session.dispose_engine()
     monitor.set_bot(None)
     monitor.reset()
+    crud.clear_crud_caches()
     clear_membership_cache()
     reset_rate_limiter()
     session.reset_db_state()

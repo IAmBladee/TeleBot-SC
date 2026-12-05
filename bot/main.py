@@ -101,7 +101,13 @@ async def error_handler(update: object, context) -> None:
 
 
 def build_application() -> Application:
-    app = ApplicationBuilder().token(config.BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(config.BOT_TOKEN)
+        .concurrent_updates(32)
+        .connection_pool_size(32)
+        .build()
+    )
 
     # --- User commands ---
     app.add_handler(CommandHandler("start", start.start))

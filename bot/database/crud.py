@@ -18,9 +18,10 @@ Optimizations
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -48,6 +49,27 @@ def _now_utc() -> datetime:
 
 def normalize_chat_id(chat_id: int | str) -> str:
     return str(chat_id).strip()
+
+
+# Short-lived write-through caches for single-instance speed optimization
+_SETTINGS_CACHE_TTL = 60.0
+_USER_CACHE_TTL = 60.0
+_settings_cache: dict | None = None
+_user_state_cache: dict[int, tuple[bool, bool, float]] = {}  # user_id -> (exists, is_banned, ts)
+_last_touched_cache: dict[int, float] = {}
+
+
+def clear_crud_caches() -> None:
+    global _settings_cache
+    _settings_cache = None
+    _user_state_cache.clear()
+    _last_touched_cache.clear()
+
+
+def _set_user_cache(telegram_id: int, exists: bool, banned: bool) -> None:
+    if len(_user_state_cache) > 10000:
+        _user_state_cache.clear()
+    _user_state_cache[telegram_id] = (exists, banned, time.monotonic())
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +116,8 @@ async def get_or_create_user(
                 user = (
                     await session.execute(select(User).where(User.telegram_id == telegram_id))
                 ).scalar_one()
+                _set_user_cache(telegram_id, True, bool(user.is_banned))
+                _last_touched_cache[telegram_id] = time.monotonic()
                 return user, True
 
             changed = False
@@ -118,6 +142,8 @@ async def get_or_create_user(
             if changed:
                 await session.commit()
                 await session.refresh(existing)
+            _set_user_cache(telegram_id, True, bool(existing.is_banned))
+            _last_touched_cache[telegram_id] = time.monotonic()
             return existing, False
 
     return await run_with_db_retry(_op, operation="get_or_create_user")
@@ -125,6 +151,10 @@ async def get_or_create_user(
 
 async def touch_user(telegram_id: int) -> None:
     """Update last_active_at only if the configured interval has elapsed."""
+    now_mono = time.monotonic()
+    last_mono = _last_touched_cache.get(telegram_id)
+    if last_mono is not None and (now_mono - last_mono) < config.LAST_ACTIVE_UPDATE_INTERVAL:
+        return
 
     async def _op() -> None:
         now = _now_utc()
@@ -140,6 +170,7 @@ async def touch_user(telegram_id: int) -> None:
             )
             await session.execute(stmt)
             await session.commit()
+        _last_touched_cache[telegram_id] = time.monotonic()
 
     await run_with_db_retry(_op, operation="touch_user")
 
@@ -148,9 +179,18 @@ async def get_user(telegram_id: int) -> User | None:
     async def _op() -> User | None:
         async with async_session() as session:
             result = await session.execute(select(User).where(User.telegram_id == telegram_id))
-            return result.scalar_one_or_none()
+            user = result.scalar_one_or_none()
+            _set_user_cache(telegram_id, user is not None, bool(user and user.is_banned))
+            return user
 
     return await run_with_db_retry(_op, operation="get_user")
+
+
+async def is_user_registered(telegram_id: int) -> bool:
+    cached = _user_state_cache.get(telegram_id)
+    if cached is not None and (time.monotonic() - cached[2]) < _USER_CACHE_TTL and cached[0]:
+        return True
+    return (await get_user(telegram_id)) is not None
 
 
 async def ban_user(telegram_id: int) -> bool:
@@ -162,6 +202,7 @@ async def ban_user(telegram_id: int) -> bool:
                 return False
             user.is_banned = True
             await session.commit()
+            _set_user_cache(telegram_id, True, True)
             return True
 
     return await run_with_db_retry(_op, operation="ban_user")
@@ -176,12 +217,16 @@ async def unban_user(telegram_id: int) -> bool:
                 return False
             user.is_banned = False
             await session.commit()
+            _set_user_cache(telegram_id, True, False)
             return True
 
     return await run_with_db_retry(_op, operation="unban_user")
 
 
 async def is_banned(telegram_id: int) -> bool:
+    cached = _user_state_cache.get(telegram_id)
+    if cached is not None and (time.monotonic() - cached[2]) < _USER_CACHE_TTL:
+        return cached[1]
     user = await get_user(telegram_id)
     return bool(user and user.is_banned)
 
@@ -206,34 +251,34 @@ async def get_stats() -> dict:
             today_start = now - timedelta(hours=24)
             week_start = now - timedelta(days=7)
 
-            total_users = (await session.execute(select(func.count()).select_from(User))).scalar_one()
-            active_today = (
+            user_row = (
                 await session.execute(
-                    select(func.count()).select_from(User).where(User.last_active_at >= today_start)
+                    select(
+                        func.count().label("total_users"),
+                        func.coalesce(
+                            func.sum(case((User.last_active_at >= today_start, 1), else_=0)), 0
+                        ).label("active_today"),
+                        func.coalesce(
+                            func.sum(case((User.last_active_at >= week_start, 1), else_=0)), 0
+                        ).label("active_week"),
+                        func.coalesce(
+                            func.sum(case((User.is_banned.is_(True), 1), else_=0)), 0
+                        ).label("banned_users"),
+                    ).select_from(User)
                 )
-            ).scalar_one()
-            active_week = (
-                await session.execute(
-                    select(func.count()).select_from(User).where(User.last_active_at >= week_start)
-                )
-            ).scalar_one()
-            banned_users = (
-                await session.execute(
-                    select(func.count()).select_from(User).where(User.is_banned.is_(True))
-                )
-            ).scalar_one()
+            ).one()
             total_messages = (await session.execute(select(func.count()).select_from(Message))).scalar_one()
             total_broadcasts = (
                 await session.execute(select(func.count()).select_from(BroadcastLog))
             ).scalar_one()
 
             return {
-                "total_users": total_users,
-                "active_today": active_today,
-                "active_week": active_week,
-                "banned_users": banned_users,
-                "total_messages": total_messages,
-                "total_broadcasts": total_broadcasts,
+                "total_users": int(user_row.total_users or 0),
+                "active_today": int(user_row.active_today or 0),
+                "active_week": int(user_row.active_week or 0),
+                "banned_users": int(user_row.banned_users or 0),
+                "total_messages": int(total_messages or 0),
+                "total_broadcasts": int(total_broadcasts or 0),
             }
 
     return await run_with_db_retry(_op, operation="get_stats")
@@ -302,6 +347,63 @@ async def upsert_user_membership(
             await session.commit()
 
     await run_with_db_retry(_op, operation="upsert_user_membership")
+
+
+async def upsert_user_memberships_batch(items: list[dict]) -> None:
+    """Persist multiple membership updates in a single DB session/transaction."""
+    if not items:
+        return
+
+    async def _op() -> None:
+        insert_fn = sqlite_insert if _is_sqlite() else pg_insert
+        async with async_session() as session:
+            for item in items:
+                now = item.get("verified_at") or _now_utc()
+                chat_key = normalize_chat_id(item["chat_id"])
+                user_id = item["user_id"]
+                status = item["status"]
+                is_member = item["is_member"]
+                existing = (
+                    await session.execute(
+                        select(UserMembership).where(
+                            UserMembership.user_id == user_id,
+                            UserMembership.chat_id == chat_key,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing is None:
+                    stmt = (
+                        insert_fn(UserMembership)
+                        .values(
+                            user_id=user_id,
+                            chat_id=chat_key,
+                            status=status,
+                            is_member=is_member,
+                            last_verified_at=now if item.get("verified_at") is not None else None,
+                            last_changed_at=now,
+                        )
+                        .on_conflict_do_update(
+                            index_elements=["user_id", "chat_id"],
+                            set_={
+                                "status": status,
+                                "is_member": is_member,
+                                "last_verified_at": now if item.get("verified_at") is not None else UserMembership.last_verified_at,
+                                "last_changed_at": now,
+                            },
+                        )
+                    )
+                    await session.execute(stmt)
+                else:
+                    status_changed = existing.status != status or existing.is_member != is_member
+                    existing.status = status
+                    existing.is_member = is_member
+                    if item.get("verified_at") is not None:
+                        existing.last_verified_at = item["verified_at"]
+                    if item.get("changed") or status_changed:
+                        existing.last_changed_at = now
+            await session.commit()
+
+    await run_with_db_retry(_op, operation="upsert_user_memberships_batch")
 
 
 async def get_user_membership_map(user_id: int) -> dict[str, UserMembership]:
@@ -385,6 +487,58 @@ async def save_support_mappings(
     await run_with_db_retry(_op, operation="save_support_mappings")
 
 
+async def save_support_mappings_and_log_message(
+    mappings: list[dict],
+    *,
+    sender_id: int,
+    receiver_id: int,
+    content_type: str,
+    content_reference: str | None = None,
+    file_id: str | None = None,
+    telegram_message_id: int | None = None,
+) -> None:
+    """Persist support reply mappings and message log in a single DB transaction."""
+
+    async def _op() -> None:
+        now = _now_utc()
+        insert_fn = sqlite_insert if _is_sqlite() else pg_insert
+        async with async_session() as session:
+            for item in mappings:
+                stmt = (
+                    insert_fn(SupportMapping)
+                    .values(
+                        admin_id=item["admin_id"],
+                        admin_message_id=item["admin_message_id"],
+                        user_id=item["user_id"],
+                        user_chat_id=item["user_chat_id"],
+                        user_message_id=item.get("user_message_id"),
+                        created_at=now,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=["admin_id", "admin_message_id"],
+                        set_={
+                            "user_id": item["user_id"],
+                            "user_chat_id": item["user_chat_id"],
+                            "user_message_id": item.get("user_message_id"),
+                        },
+                    )
+                )
+                await session.execute(stmt)
+            session.add(
+                Message(
+                    sender_id=sender_id,
+                    receiver_id=receiver_id,
+                    content_type=content_type,
+                    content_reference=content_reference,
+                    file_id=file_id,
+                    telegram_message_id=telegram_message_id,
+                )
+            )
+            await session.commit()
+
+    await run_with_db_retry(_op, operation="save_support_mappings_and_log_message")
+
+
 async def get_support_target(admin_id: int, admin_message_id: int) -> SupportMapping | None:
     async def _op() -> SupportMapping | None:
         async with async_session() as session:
@@ -447,14 +601,33 @@ async def _ensure_settings_row(session) -> Settings:
     return settings
 
 
-async def get_welcome_message() -> str:
-    async def _op() -> str:
+def _update_settings_cache(settings: Settings) -> dict:
+    global _settings_cache
+    _settings_cache = {
+        "welcome_message": settings.welcome_message,
+        "maintenance_mode": bool(settings.maintenance_mode),
+        "maintenance_message": settings.maintenance_message or config.DEFAULT_MAINTENANCE_MESSAGE,
+        "ts": time.monotonic(),
+    }
+    return _settings_cache
+
+
+async def _get_cached_settings() -> dict:
+    if _settings_cache is not None and (time.monotonic() - _settings_cache["ts"]) < _SETTINGS_CACHE_TTL:
+        return _settings_cache
+
+    async def _op() -> dict:
         async with async_session() as session:
             settings = await _ensure_settings_row(session)
             await session.commit()
-            return settings.welcome_message
+            return _update_settings_cache(settings)
 
-    return await run_with_db_retry(_op, operation="get_welcome_message")
+    return await run_with_db_retry(_op, operation="get_settings")
+
+
+async def get_welcome_message() -> str:
+    data = await _get_cached_settings()
+    return data["welcome_message"]
 
 
 async def set_welcome_message(new_message: str) -> None:
@@ -463,18 +636,14 @@ async def set_welcome_message(new_message: str) -> None:
             settings = await _ensure_settings_row(session)
             settings.welcome_message = new_message
             await session.commit()
+            _update_settings_cache(settings)
 
     await run_with_db_retry(_op, operation="set_welcome_message")
 
 
 async def is_maintenance_mode() -> bool:
-    async def _op() -> bool:
-        async with async_session() as session:
-            result = await session.execute(select(Settings.maintenance_mode).order_by(Settings.id.asc()).limit(1))
-            val = result.scalar_one_or_none()
-            return bool(val)
-
-    return await run_with_db_retry(_op, operation="is_maintenance_mode")
+    data = await _get_cached_settings()
+    return bool(data["maintenance_mode"])
 
 
 async def set_maintenance_mode(enabled: bool, message: str | None = None) -> None:
@@ -485,23 +654,14 @@ async def set_maintenance_mode(enabled: bool, message: str | None = None) -> Non
             if message is not None:
                 settings.maintenance_message = message
             await session.commit()
+            _update_settings_cache(settings)
 
     await run_with_db_retry(_op, operation="set_maintenance_mode")
 
 
 async def get_maintenance_status() -> tuple[bool, str]:
-    async def _op() -> tuple[bool, str]:
-        async with async_session() as session:
-            settings = (
-                await session.execute(select(Settings).order_by(Settings.id.asc()).limit(1))
-            ).scalar_one_or_none()
-            if settings is None:
-                return False, config.DEFAULT_MAINTENANCE_MESSAGE
-            return bool(settings.maintenance_mode), (
-                settings.maintenance_message or config.DEFAULT_MAINTENANCE_MESSAGE
-            )
-
-    return await run_with_db_retry(_op, operation="get_maintenance_status")
+    data = await _get_cached_settings()
+    return bool(data["maintenance_mode"]), data["maintenance_message"]
 
 
 # ---------------------------------------------------------------------------

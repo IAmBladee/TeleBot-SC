@@ -10,6 +10,7 @@ reply-routing mappings in PostgreSQL so admin replies survive restarts.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from datetime import datetime, timezone
@@ -87,13 +88,13 @@ async def _relay_to_admins(
         return
 
     try:
-        db_user = await crud.get_user(user.id)
+        registered = await crud.is_user_registered(user.id)
     except Exception as exc:
         logger.warning("DB unavailable fetching user %s: %s", user.id, config.sanitize_secrets(str(exc)))
         await message.reply_text("⚠️ Service is temporarily unavailable. Please try again shortly.")
         return
 
-    if db_user is None:
+    if not registered:
         await message.reply_text("Please send /start first to register and verify your membership.")
         return
 
@@ -102,11 +103,6 @@ async def _relay_to_admins(
             "⚠️ You are sending messages too quickly. Please wait before sending more messages."
         )
         return
-
-    try:
-        await crud.touch_user(user.id)
-    except Exception:
-        logger.debug("Non-fatal failure updating last_active_at for %s", user.id, exc_info=True)
 
     content_type = "text" if override_text else detect_content_type(message)
     if override_text:
@@ -127,10 +123,7 @@ async def _relay_to_admins(
         f"🕒 Time: {now_str}"
     )
 
-    mappings_to_save: list[dict] = []
-    delivered_to_any_admin = False
-
-    for admin_id in config.ADMIN_IDS:
+    async def _send_to_admin(admin_id: int) -> list[dict]:
         try:
             header_msg = await context.bot.send_message(
                 chat_id=admin_id, text=header, parse_mode=ParseMode.HTML
@@ -143,26 +136,22 @@ async def _relay_to_admins(
                     from_chat_id=message.chat_id,
                     message_id=message.message_id,
                 )
-            delivered_to_any_admin = True
-            # Map BOTH the header and content message IDs so replying to either works
-            mappings_to_save.append(
+            return [
                 {
                     "admin_id": admin_id,
                     "admin_message_id": header_msg.message_id,
                     "user_id": user.id,
                     "user_chat_id": message.chat_id,
                     "user_message_id": message.message_id,
-                }
-            )
-            mappings_to_save.append(
+                },
                 {
                     "admin_id": admin_id,
                     "admin_message_id": sent.message_id,
                     "user_id": user.id,
                     "user_chat_id": message.chat_id,
                     "user_message_id": message.message_id,
-                }
-            )
+                },
+            ]
         except Forbidden:
             logger.warning("Admin %s has not started or blocked the bot.", admin_id)
         except TelegramError as exc:
@@ -171,37 +160,47 @@ async def _relay_to_admins(
                 admin_id,
                 config.sanitize_secrets(str(exc)),
             )
+        return []
 
-    if not delivered_to_any_admin:
+    # Deliver to all admins concurrently (and touch_user is zero-DB unless interval elapsed)
+    admin_results = await asyncio.gather(*(_send_to_admin(aid) for aid in config.ADMIN_IDS))
+    mappings_to_save = [m for batch in admin_results for m in batch]
+
+    if not mappings_to_save:
         await message.reply_text(
             "⚠️ Unable to reach support administrators right now. Please try again later."
         )
         return
 
-    try:
-        await crud.save_support_mappings(mappings_to_save)
-        await crud.log_message(
-            sender_id=user.id,
-            receiver_id=0,
-            content_type=content_type,
-            content_reference=content_reference,
-            file_id=file_id,
-            telegram_message_id=message.message_id,
-        )
-    except Exception as exc:
-        logger.warning(
-            "Failed to persist support mapping/message log for user %s: %s",
-            user.id,
-            config.sanitize_secrets(str(exc)),
-        )
+    async def _persist() -> None:
+        try:
+            await crud.touch_user(user.id)
+            await crud.save_support_mappings_and_log_message(
+                mappings_to_save,
+                sender_id=user.id,
+                receiver_id=0,
+                content_type=content_type,
+                content_reference=content_reference,
+                file_id=file_id,
+                telegram_message_id=message.message_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist support mapping/message log for user %s: %s",
+                user.id,
+                config.sanitize_secrets(str(exc)),
+            )
 
-    await log_event(
-        context.bot,
-        f"📩 <b>Support Request</b>\n\nFrom: @{safe_username} (<code>{user.id}</code>)\n"
-        f"Type: {html.escape(content_type)}",
+    # Reply to user, persist mapping/log, and notify LOG_GROUP_ID concurrently
+    await asyncio.gather(
+        message.reply_text("✅ Your message has been sent to our support team."),
+        _persist(),
+        log_event(
+            context.bot,
+            f"📩 <b>Support Request</b>\n\nFrom: @{safe_username} (<code>{user.id}</code>)\n"
+            f"Type: {html.escape(content_type)}",
+        ),
     )
-
-    await message.reply_text("✅ Your message has been sent to our support team.")
 
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
