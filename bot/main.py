@@ -23,6 +23,7 @@ from telegram.ext import (
     Application,
     ApplicationBuilder,
     CallbackQueryHandler,
+    ChatJoinRequestHandler,
     ChatMemberHandler,
     CommandHandler,
     MessageHandler,
@@ -33,7 +34,7 @@ from bot import config
 from bot.database import crud, session
 from bot.handlers import admin_commands, admin_reply, start, user_messages
 from bot.services.broadcast import resume_pending_broadcasts, stop_broadcast_tasks_on_shutdown
-from bot.services.membership import handle_chat_member_update
+from bot.services.membership import handle_chat_join_request, handle_chat_member_update
 from bot.services.monitoring import (
     Severity,
     monitor,
@@ -54,6 +55,7 @@ ALLOWED_UPDATES = [
     Update.MESSAGE,
     Update.CALLBACK_QUERY,
     Update.CHAT_MEMBER,
+    Update.CHAT_JOIN_REQUEST,
 ]
 
 
@@ -137,10 +139,11 @@ def build_application() -> Application:
         )
     )
 
-    # --- Continuous membership events ---
+    # --- Continuous membership & join-request events ---
     app.add_handler(
         ChatMemberHandler(handle_chat_member_update, ChatMemberHandler.CHAT_MEMBER)
     )
+    app.add_handler(ChatJoinRequestHandler(handle_chat_join_request))
 
     # --- Admin replies (group=0) ---
     if config.ADMIN_IDS:

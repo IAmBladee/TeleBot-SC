@@ -12,7 +12,12 @@ from telegram.error import TimedOut
 from bot import config
 from bot.database import crud
 from bot.handlers import start, user_messages
-from bot.services.membership import clear_membership_cache, handle_chat_member_update, verify_membership
+from bot.services.membership import (
+    clear_membership_cache,
+    handle_chat_join_request,
+    handle_chat_member_update,
+    verify_membership,
+)
 from tests.conftest import make_context, make_update
 
 
@@ -158,3 +163,76 @@ async def test_transient_telegram_error_preserves_stored_membership(db_env, fake
     db_map = await crud.get_user_membership_map(user_id)
     assert db_map["-100111"].is_member is True
     assert db_map["-100222"].is_member is True
+
+
+@pytest.mark.asyncio
+async def test_join_request_allows_access_and_respects_subsequent_leave_or_kick(db_env, fake_bot):
+    user_id = 404
+    ctx = make_context(fake_bot)
+    fake_bot.get_chat_member = AsyncMock(return_value=_member("left", user_id=user_id))
+
+    # 1. Neither joined nor requested -> blocked
+    res = await verify_membership(fake_bot, user_id, force_refresh=True)
+    assert not res.is_allowed
+    assert len(res.unjoined_chats) == 2
+
+    # 2. User sends join request for Channel A only -> still missing Channel B
+    cjr_a = SimpleNamespace(
+        chat_join_request=SimpleNamespace(
+            chat=SimpleNamespace(id=-100111, username=None),
+            from_user=SimpleNamespace(id=user_id, is_bot=False),
+        )
+    )
+    await handle_chat_join_request(cjr_a, ctx)
+    res = await verify_membership(fake_bot, user_id, force_refresh=True)
+    assert not res.is_allowed
+    assert [c["chat_id"] for c in res.unjoined_chats] == [-100222]
+
+    # 3. User sends join request for Channel B -> allowed even while getChatMember returns "left"
+    cjr_b = SimpleNamespace(
+        chat_join_request=SimpleNamespace(
+            chat=SimpleNamespace(id=-100222, username=None),
+            from_user=SimpleNamespace(id=user_id, is_bot=False),
+        )
+    )
+    await handle_chat_join_request(cjr_b, ctx)
+
+    # Clear memory cache to confirm DB persistence across restarts
+    clear_membership_cache(user_id)
+    res = await verify_membership(fake_bot, user_id, force_refresh=True)
+    assert res.is_allowed
+
+    # 4. /start grants access
+    u_start = make_update(user_id, text="/start")
+    await start.start(u_start, ctx)
+    assert "Welcome" in u_start.message.reply_text.call_args.args[0]
+
+    # 5. Admin approves user in Channel A, then user leaves Channel A -> access revoked
+    await handle_chat_member_update(
+        SimpleNamespace(
+            chat_member=SimpleNamespace(
+                chat=SimpleNamespace(id=-100111, username=None),
+                new_chat_member=_member("member", user_id=user_id),
+            )
+        ),
+        ctx,
+    )
+    await handle_chat_member_update(
+        SimpleNamespace(
+            chat_member=SimpleNamespace(
+                chat=SimpleNamespace(id=-100111, username=None),
+                new_chat_member=_member("left", user_id=user_id),
+            )
+        ),
+        ctx,
+    )
+    res = await verify_membership(fake_bot, user_id, force_refresh=True)
+    assert not res.is_allowed
+    assert [c["chat_id"] for c in res.unjoined_chats] == [-100111]
+
+    # 6. If user with pending join_requested in Channel B gets kicked -> access revoked
+    fake_bot.get_chat_member = AsyncMock(return_value=_member("kicked", user_id=user_id))
+    res = await verify_membership(fake_bot, user_id, force_refresh=True)
+    assert not res.is_allowed
+    assert [c["chat_id"] for c in res.unjoined_chats] == [-100111, -100222]
+

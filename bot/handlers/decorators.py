@@ -27,8 +27,8 @@ logger = logging.getLogger(__name__)
 
 FORCE_JOIN_TEXT = (
     "🔒 <b>Access Restricted</b>\n\n"
-    "To use this bot, please join all required group(s)/channel(s) below.\n"
-    "Once joined, tap <b>Verify</b>."
+    "To use this bot, please join (or send a join request to) all required group(s)/channel(s) below.\n"
+    "Once done, tap <b>Verify</b>."
 )
 
 
