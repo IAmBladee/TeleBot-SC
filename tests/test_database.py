@@ -138,6 +138,39 @@ def test_alembic_upgrade_preserves_existing_data(tmp_path, monkeypatch):
     sync_engine.dispose()
 
 
+def test_alembic_0003_reconciles_partial_0002_state(tmp_path, monkeypatch):
+    """If alembic_version was stamped/stuck at 0002 with only 0001 tables, 0003 repairs it."""
+    db_file = tmp_path / "reconcile_test.db"
+    async_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    sync_url = f"sqlite:///{db_file.as_posix()}"
+
+    monkeypatch.setenv("BOT_TOKEN", "123:TEST")
+    monkeypatch.setenv("DATABASE_URL", async_url)
+    config.reload_config()
+
+    alembic_cfg = AlembicConfig("alembic.ini")
+    command.upgrade(alembic_cfg, "0001")
+
+    sync_engine = create_engine(sync_url)
+    with sync_engine.begin() as conn:
+        conn.execute(text("UPDATE alembic_version SET version_num = '0002'"))
+
+    command.upgrade(alembic_cfg, "head")
+
+    with sync_engine.connect() as conn:
+        cols = {r[1] for r in conn.execute(text("PRAGMA table_info(broadcast_logs)")).fetchall()}
+        assert "admin_id" in cols
+        assert "status" in cols
+        tables = {
+            r[0]
+            for r in conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type='table'")
+            ).fetchall()
+        }
+        assert {"user_memberships", "support_mappings", "broadcast_deliveries", "incident_states"} <= tables
+    sync_engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_maintenance_mode_blocks_users_allows_admins(db_env, fake_bot):
     admin_ctx = make_context(fake_bot, args=["on"])

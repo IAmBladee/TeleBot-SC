@@ -55,7 +55,9 @@ def main() -> int:
         print(config.sanitize_secrets(proc.stderr), file=sys.stderr, end="")
 
     if proc.returncode != 0:
-        err_text = config.sanitize_secrets((proc.stderr or proc.stdout or "").strip())
+        raw_err = config.sanitize_secrets((proc.stderr or proc.stdout or "").strip())
+        # Keep the tail of tracebacks so the actual exception message is visible in alerts
+        err_text = raw_err[-450:] if len(raw_err) > 450 else raw_err
         logger.error("Alembic migration failed with exit code %d", proc.returncode)
         try:
             asyncio.run(_alert_migration_failure(err_text))
