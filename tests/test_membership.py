@@ -11,7 +11,7 @@ from telegram.error import TimedOut
 
 from bot import config
 from bot.database import crud
-from bot.handlers import start, user_messages
+from bot.handlers import admin_commands, start, user_messages
 from bot.services.membership import (
     clear_membership_cache,
     handle_chat_join_request,
@@ -245,4 +245,72 @@ async def test_join_request_allows_access_and_respects_subsequent_leave_or_kick(
     res = await verify_membership(fake_bot, user_id, force_refresh=True)
     assert not res.is_allowed
     assert [c["chat_id"] for c in res.unjoined_chats] == [-100111, -100222]
+
+
+@pytest.mark.asyncio
+async def test_admin_dismiss_and_rerequest_and_ttl_expiry(db_env, fake_bot, monkeypatch):
+    user_id = 405
+    ctx = make_context(fake_bot)
+    fake_bot.get_chat_member = AsyncMock(return_value=_member("left", user_id=user_id))
+
+    # User sends join requests to both channels -> admins notified with Approve/Dismiss buttons
+    for cid in (-100111, -100222):
+        await handle_chat_join_request(
+            SimpleNamespace(
+                chat_join_request=SimpleNamespace(
+                    chat=SimpleNamespace(id=cid, username=None),
+                    from_user=SimpleNamespace(id=user_id, username="req_user", first_name="Req", is_bot=False),
+                )
+            ),
+            ctx,
+        )
+    assert (await verify_membership(fake_bot, user_id, force_refresh=False)).is_allowed
+
+    # Admin clicks ❌ Dismiss on Channel A -> access immediately revoked
+    u_dismiss = make_update(999, callback_data=f"jr_dismiss:-100111:{user_id}")
+    await admin_commands.join_request_decision_callback(u_dismiss, ctx)
+    fake_bot.decline_chat_join_request.assert_awaited_once_with(chat_id=-100111, user_id=user_id)
+    res_after_dismiss = await verify_membership(fake_bot, user_id, force_refresh=False)
+    assert not res_after_dismiss.is_allowed
+    assert [c["chat_id"] for c in res_after_dismiss.unjoined_chats] == [-100111]
+
+    # User re-sends join request to Channel A -> eligibility restored
+    await handle_chat_join_request(
+        SimpleNamespace(
+            chat_join_request=SimpleNamespace(
+                chat=SimpleNamespace(id=-100111, username=None),
+                from_user=SimpleNamespace(id=user_id, username="req_user", first_name="Req", is_bot=False),
+            )
+        ),
+        ctx,
+    )
+    assert (await verify_membership(fake_bot, user_id, force_refresh=True)).is_allowed
+
+    # Admin clicks ✅ Approve on Channel A -> DB records real member status
+    u_approve = make_update(999, callback_data=f"jr_approve:-100111:{user_id}")
+    await admin_commands.join_request_decision_callback(u_approve, ctx)
+    fake_bot.approve_chat_join_request.assert_awaited_once_with(chat_id=-100111, user_id=user_id)
+    db_map = await crud.get_user_membership_map(user_id)
+    assert db_map["-100111"].is_member is True
+    assert db_map["-100111"].status == "member"
+
+    # Simulate Channel B join_requested aging past JOIN_REQUEST_TTL -> expires back to missing
+    monkeypatch.setattr(config, "JOIN_REQUEST_TTL", 60)
+    old_req_dt = datetime.now(timezone.utc) - timedelta(seconds=120)
+    await crud.upsert_user_membership(
+        user_id, -100222, "join_requested", False, verified_at=old_req_dt, changed=True
+    )
+    clear_membership_cache(user_id)
+
+    # Channel A is member, Channel B is still "left" and its join_requested expired
+    async def check_ab(chat_id, user_id):
+        return _member("member" if chat_id == -100111 else "left", user_id=user_id)
+
+    fake_bot.get_chat_member = AsyncMock(side_effect=check_ab)
+    res_expired = await verify_membership(fake_bot, user_id, force_refresh=True)
+    assert not res_expired.is_allowed
+    assert [c["chat_id"] for c in res_expired.unjoined_chats] == [-100222]
+    db_map_after = await crud.get_user_membership_map(user_id)
+    assert db_map_after["-100222"].status == "left"
+
 

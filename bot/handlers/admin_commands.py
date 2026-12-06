@@ -7,16 +7,18 @@ from __future__ import annotations
 
 import html
 import logging
+from datetime import datetime, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
 from bot import config
 from bot.database import crud
 from bot.handlers.decorators import admin_only, is_admin
 from bot.services.broadcast import request_broadcast_cancel, spawn_broadcast_task
+from bot.services.membership import is_valid_member_status, set_membership_cache_entry
 from bot.services.monitoring import monitor
 from bot.utils.logging_group import log_event
 
@@ -336,3 +338,103 @@ async def maintenance_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
     else:
         await message.reply_text("Usage: /maintenance [on|off|status] [optional message]")
+
+
+@admin_only
+async def join_request_decision_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle admin ✅ Approve / ❌ Dismiss inline buttons for pending join requests."""
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+
+    parts = query.data.split(":", 2)
+    if len(parts) != 3:
+        await query.answer("⚠️ Invalid join request action.", show_alert=True)
+        return
+
+    action_raw, chat_key, target_uid_raw = parts
+    target_user_id = _parse_int_arg(target_uid_raw)
+    if target_user_id is None:
+        await query.answer("⚠️ Invalid user ID.", show_alert=True)
+        return
+
+    chat_id_arg: int | str = int(chat_key) if chat_key.lstrip("-").isdigit() else chat_key
+    chat_title = chat_key
+    for item in config.FORCE_JOIN_CHATS:
+        if crud.normalize_chat_id(item["chat_id"]) == chat_key:
+            chat_title = str(item.get("title", chat_key))
+            break
+
+    now_dt = datetime.now(timezone.utc)
+    safe_title = html.escape(chat_title)
+
+    if action_raw == "jr_approve":
+        try:
+            await context.bot.approve_chat_join_request(chat_id=chat_id_arg, user_id=target_user_id)
+            await crud.upsert_user_membership(
+                user_id=target_user_id,
+                chat_id=chat_key,
+                status="member",
+                is_member=True,
+                verified_at=now_dt,
+                changed=True,
+            )
+            set_membership_cache_entry(target_user_id, chat_key, True, "member")
+            await query.answer("✅ Approved!")
+            await query.edit_message_text(
+                f"✅ <b>Approved</b> user <code>{target_user_id}</code> for <b>{safe_title}</b>.",
+                parse_mode=ParseMode.HTML,
+            )
+        except BadRequest as exc:
+            # Request may have already been approved/cancelled/handled — reconcile from Telegram
+            status_str = "left"
+            is_member = False
+            try:
+                member = await context.bot.get_chat_member(chat_id=chat_id_arg, user_id=target_user_id)
+                is_member, status_str = is_valid_member_status(member)
+            except TelegramError:
+                pass
+            await crud.upsert_user_membership(
+                user_id=target_user_id,
+                chat_id=chat_key,
+                status=status_str,
+                is_member=is_member,
+                verified_at=now_dt,
+                changed=True,
+            )
+            set_membership_cache_entry(target_user_id, chat_key, is_member, status_str)
+            await query.answer("ℹ️ Request already handled or cancelled.", show_alert=True)
+            await query.edit_message_text(
+                f"ℹ️ Request for <code>{target_user_id}</code> in <b>{safe_title}</b> was already handled/cancelled "
+                f"(current status: <code>{html.escape(status_str)}</code>).",
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError as exc:
+            await query.answer(f"❌ Error: {str(exc)[:180]}", show_alert=True)
+        return
+
+    if action_raw == "jr_dismiss":
+        note = ""
+        try:
+            await context.bot.decline_chat_join_request(chat_id=chat_id_arg, user_id=target_user_id)
+        except BadRequest as exc:
+            note = f" ({html.escape(str(exc))})"
+        except TelegramError as exc:
+            await query.answer(f"❌ Error: {str(exc)[:180]}", show_alert=True)
+            return
+
+        await crud.upsert_user_membership(
+            user_id=target_user_id,
+            chat_id=chat_key,
+            status="left",
+            is_member=False,
+            verified_at=now_dt,
+            changed=True,
+        )
+        set_membership_cache_entry(target_user_id, chat_key, False, "left")
+        await query.answer("❌ Dismissed!")
+        await query.edit_message_text(
+            f"❌ <b>Dismissed</b> user <code>{target_user_id}</code>'s request for <b>{safe_title}</b>."
+            f" Bot access revoked.{note}",
+            parse_mode=ParseMode.HTML,
+        )

@@ -14,12 +14,14 @@ Centralizes all mandatory channel/group membership verification using:
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from telegram import Bot, ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
@@ -31,8 +33,9 @@ logger = logging.getLogger(__name__)
 
 JOIN_REQUESTED_STATUS = "join_requested"
 
-# In-memory short-lived cache: (user_id, normalized_chat_id) -> (is_eligible, status, monotonic_ts)
-_membership_cache: dict[tuple[int, str], tuple[bool, str, float]] = {}
+# In-memory short-lived cache:
+# (user_id, normalized_chat_id) -> (is_eligible, status, cached_monotonic, request_dt)
+_membership_cache: dict[tuple[int, str], tuple[bool, str, float, datetime | None]] = {}
 
 
 @dataclass
@@ -51,6 +54,26 @@ def clear_membership_cache(user_id: int | None = None) -> None:
     keys = [k for k in _membership_cache if k[0] == user_id]
     for k in keys:
         _membership_cache.pop(k, None)
+
+
+def set_membership_cache_entry(
+    user_id: int,
+    chat_id: int | str,
+    is_eligible: bool,
+    status: str,
+    *,
+    request_dt: datetime | None = None,
+) -> None:
+    chat_key = crud.normalize_chat_id(chat_id)
+    _membership_cache[(user_id, chat_key)] = (is_eligible, status, time.monotonic(), request_dt)
+
+
+def _is_request_expired(ref_dt: datetime | None, now_dt: datetime) -> bool:
+    if config.JOIN_REQUEST_TTL <= 0 or ref_dt is None:
+        return False
+    if ref_dt.tzinfo is None:
+        ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+    return (now_dt - ref_dt).total_seconds() > config.JOIN_REQUEST_TTL
 
 
 def is_valid_member_status(member: ChatMember) -> tuple[bool, str]:
@@ -121,7 +144,7 @@ async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAUL
     now_dt = datetime.now(timezone.utc)
     chat_key = crud.normalize_chat_id(matched_chat["chat_id"])
 
-    _membership_cache[(target_user.id, chat_key)] = (is_member, status, time.monotonic())
+    _membership_cache[(target_user.id, chat_key)] = (is_member, status, time.monotonic(), None)
 
     try:
         await crud.upsert_user_membership(
@@ -172,6 +195,7 @@ async def handle_chat_join_request(update: Update, context: ContextTypes.DEFAULT
         bool(config.ALLOW_JOIN_REQUESTS),
         JOIN_REQUESTED_STATUS,
         time.monotonic(),
+        now_dt,
     )
 
     try:
@@ -196,6 +220,50 @@ async def handle_chat_join_request(update: Update, context: ContextTypes.DEFAULT
             config.sanitize_secrets(str(exc)),
         )
 
+    # Notify admins with Approve / Dismiss buttons so decisions immediately sync with bot DB
+    if config.ADMIN_IDS and context.bot is not None:
+        safe_title = html.escape(str(matched_chat.get("title", chat_key)))
+        safe_name = html.escape(getattr(target_user, "first_name", None) or "User")
+        username = getattr(target_user, "username", None)
+        safe_username = f"@{html.escape(username)}" if username else "N/A"
+        text = (
+            "📥 <b>New Join Request</b>\n\n"
+            f"📢 Channel: <b>{safe_title}</b>\n"
+            f"👤 User: {safe_name} ({safe_username})\n"
+            f"🆔 User ID: <code>{target_user.id}</code>"
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "✅ Approve",
+                        callback_data=f"jr_approve:{chat_key}:{target_user.id}",
+                    ),
+                    InlineKeyboardButton(
+                        "❌ Dismiss",
+                        callback_data=f"jr_dismiss:{chat_key}:{target_user.id}",
+                    ),
+                ]
+            ]
+        )
+
+        async def _notify_admin(admin_id: int) -> None:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=text,
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.HTML,
+                )
+            except (Forbidden, TelegramError) as exc:
+                logger.debug(
+                    "Could not send join request prompt to admin %s: %s",
+                    admin_id,
+                    config.sanitize_secrets(str(exc)),
+                )
+
+        await asyncio.gather(*(_notify_admin(aid) for aid in config.ADMIN_IDS))
+
 
 async def verify_membership(
     bot: Bot,
@@ -216,6 +284,7 @@ async def verify_membership(
 
     ttl = config.MEMBERSHIP_CACHE_TTL
     now_mono = time.monotonic()
+    now_dt = datetime.now(timezone.utc)
 
     # Fast path: zero DB queries and zero API calls if in-memory cache is warm and valid
     if not force_refresh and ttl > 0:
@@ -224,6 +293,9 @@ async def verify_membership(
             chat_key = crud.normalize_chat_id(chat["chat_id"])
             cached = _membership_cache.get((user_id, chat_key))
             if cached is None or not cached[0] or (now_mono - cached[2]) > ttl:
+                all_cached_valid = False
+                break
+            if cached[1] == JOIN_REQUESTED_STATUS and _is_request_expired(cached[3], now_dt):
                 all_cached_valid = False
                 break
         if all_cached_valid:
@@ -241,7 +313,6 @@ async def verify_membership(
         )
 
     if not force_refresh and ttl > 0 and db_map:
-        now_dt = datetime.now(timezone.utc)
         db_all_valid = True
         for chat in chats:
             chat_key = crud.normalize_chat_id(chat["chat_id"])
@@ -250,6 +321,11 @@ async def verify_membership(
                 row is None
                 or not _is_row_eligible(row.is_member, row.status)
                 or row.last_verified_at is None
+            ):
+                db_all_valid = False
+                break
+            if row.status == JOIN_REQUESTED_STATUS and _is_request_expired(
+                row.last_changed_at or row.last_verified_at, now_dt
             ):
                 db_all_valid = False
                 break
@@ -263,7 +339,12 @@ async def verify_membership(
             for chat in chats:
                 chat_key = crud.normalize_chat_id(chat["chat_id"])
                 row = db_map[chat_key]
-                _membership_cache[(user_id, chat_key)] = (True, row.status, now_mono)
+                req_dt = (
+                    (row.last_changed_at or row.last_verified_at)
+                    if row.status == JOIN_REQUESTED_STATUS
+                    else None
+                )
+                _membership_cache[(user_id, chat_key)] = (True, row.status, now_mono, req_dt)
             return MembershipCheckResult(is_allowed=True)
 
     # Parallel fresh verification via Telegram getChatMember API
@@ -288,10 +369,15 @@ async def verify_membership(
         chat_key = crud.normalize_chat_id(chat["chat_id"])
         existing_row = db_map.get(chat_key)
         cached_entry = _membership_cache.get((user_id, chat_key))
-        has_pending_request = bool(
-            (existing_row is not None and existing_row.status == JOIN_REQUESTED_STATUS)
-            or (cached_entry is not None and cached_entry[1] == JOIN_REQUESTED_STATUS)
-        )
+
+        req_dt: datetime | None = None
+        has_pending_request = False
+        if existing_row is not None and existing_row.status == JOIN_REQUESTED_STATUS:
+            req_dt = existing_row.last_changed_at or existing_row.last_verified_at
+            has_pending_request = not _is_request_expired(req_dt, now_dt)
+        elif cached_entry is not None and cached_entry[1] == JOIN_REQUESTED_STATUS:
+            req_dt = cached_entry[3]
+            has_pending_request = not _is_request_expired(req_dt, now_dt)
 
         if exc is None and member is not None:
             any_api_success = True
@@ -302,6 +388,7 @@ async def verify_membership(
                     bool(config.ALLOW_JOIN_REQUESTS),
                     JOIN_REQUESTED_STATUS,
                     time.monotonic(),
+                    req_dt,
                 )
                 db_updates.append(
                     {
@@ -317,7 +404,7 @@ async def verify_membership(
                     unjoined.append(chat)
                 continue
 
-            _membership_cache[(user_id, chat_key)] = (is_member, status, time.monotonic())
+            _membership_cache[(user_id, chat_key)] = (is_member, status, time.monotonic(), None)
             db_updates.append(
                 {
                     "user_id": user_id,
@@ -325,6 +412,9 @@ async def verify_membership(
                     "status": status,
                     "is_member": is_member,
                     "verified_at": now_dt,
+                    "changed": bool(
+                        existing_row is not None and existing_row.status == JOIN_REQUESTED_STATUS and not is_member
+                    ),
                 }
             )
             if is_member:
@@ -342,12 +432,13 @@ async def verify_membership(
                         bool(config.ALLOW_JOIN_REQUESTS),
                         JOIN_REQUESTED_STATUS,
                         time.monotonic(),
+                        req_dt,
                     )
                     channel_statuses.append({"chat": chat, "state": "requested"})
                     if not config.ALLOW_JOIN_REQUESTS:
                         unjoined.append(chat)
                     continue
-                _membership_cache[(user_id, chat_key)] = (False, "left", time.monotonic())
+                _membership_cache[(user_id, chat_key)] = (False, "left", time.monotonic(), None)
                 db_updates.append(
                     {
                         "user_id": user_id,

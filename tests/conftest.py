@@ -80,6 +80,8 @@ def fake_bot():
     bot.send_message = AsyncMock(side_effect=_send_message)
     bot.copy_message = AsyncMock(side_effect=_copy_message)
     bot.get_chat_member = AsyncMock()
+    bot.approve_chat_join_request = AsyncMock(return_value=True)
+    bot.decline_chat_join_request = AsyncMock(return_value=True)
     bot.set_webhook = AsyncMock()
     bot.delete_webhook = AsyncMock()
     return bot

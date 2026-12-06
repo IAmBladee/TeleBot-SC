@@ -144,6 +144,12 @@ def build_application() -> Application:
             pattern=r"^broadcast_abort:\d+$",
         )
     )
+    app.add_handler(
+        CallbackQueryHandler(
+            admin_commands.join_request_decision_callback,
+            pattern=r"^jr_(approve|dismiss):[^:]+:\d+$",
+        )
+    )
 
     # --- Continuous membership & join-request events ---
     app.add_handler(
