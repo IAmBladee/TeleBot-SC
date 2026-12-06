@@ -114,19 +114,16 @@ DB_HEALTH_CHECK_INTERVAL: int = max(15, _parse_int(os.getenv("DB_HEALTH_CHECK_IN
 
 # --- Default messages -------------------------------------------------------
 DEFAULT_WELCOME_MESSAGE: str = (
-    "🎉 Welcome!\n\n"
-    "Thank you for joining our community.\n"
-    "You now have full access to the bot.\n\n"
-    "📩 Need help?\n"
-    "Use /admin to contact support.\n\n"
-    "Stay connected and enjoy the services provided through this bot.\n\n"
-    "Have a great day! 🚀"
+    "🎉 Swagat hai bhai!\n\n"
+    "Sabhi required channels verify ho gaye hain — ab tum bot ko full use kar sakte ho! 😎\n\n"
+    "📩 Koi video, audio, photo, file request karni ho ya kuch poochna ho?\n"
+    "Seedha yahan message ya media bhej do, ya /admin <message> likho — seedha admin tak pahunch jayega! 🚀"
 )
 
 DEFAULT_MAINTENANCE_MESSAGE: str = (
-    "🛠️ <b>Maintenance in Progress</b>\n\n"
-    "The bot is temporarily undergoing maintenance.\n"
-    "Please try again later. Thank you for your patience!"
+    "🛠️ <b>Maintenance Chal Raha Hai Bhai!</b>\n\n"
+    "Bot abhi thoda upgrade/repair ho raha hai.\n"
+    "Thodi der baad try karna, jaldi wapas aate hain! 🙏"
 )
 
 

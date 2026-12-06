@@ -51,7 +51,7 @@ async def test_ban_persistence_and_start_block(db_env, fake_bot):
     )()
     u_start = make_update(503, text="/start")
     await start.start(u_start, make_context(fake_bot))
-    assert "do not have access" in u_start.message.reply_text.call_args.args[0].lower()
+    assert "banned" in u_start.message.reply_text.call_args.args[0].lower()
 
     # Unban restores eligibility
     assert await crud.unban_user(503) is True

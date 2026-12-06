@@ -61,7 +61,7 @@ async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not allowed:
         return
 
-    await query.answer("✅ Membership verified!")
+    await query.answer("🎉 Wah! Verification ho gaya, swagat hai!")
     try:
         if query.message is not None:
             await query.message.delete()
@@ -82,7 +82,7 @@ async def _grant_access(
         welcome_message = await crud.get_welcome_message()
     except Exception as exc:
         logger.warning("Failed to grant access due to DB error: %s", config.sanitize_secrets(str(exc)))
-        err_msg = "⚠️ Service is temporarily unavailable. Please try again in a moment."
+        err_msg = "⚠️ Server abhi thoda busy hai bhai, ek minute baad phir try karo!"
         if reply_target is not None:
             await reply_target.reply_text(err_msg)
         elif chat_id is not None:
@@ -116,12 +116,13 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     text = (
-        "ℹ️ <b>Help</b>\n\n"
-        "/start - Start the bot\n"
-        "/help - Show this help message\n"
-        "/admin &lt;message&gt; - Contact support\n\n"
-        "You can also just send a message, photo, video, voice note, "
-        "audio, sticker, or document directly — it will be forwarded to our support team."
+        "ℹ️ <b>Madad Chahiye? Yeh Lo Guide!</b>\n\n"
+        "/start - Bot start aur membership check karne ke liye\n"
+        "/help - Yeh guide dubara dekhne ke liye\n"
+        "/admin &lt;message&gt; - Seedha admin ko message bhejne ke liye\n\n"
+        "💡 <b>Pro Tip:</b> Koi command likhna zaroori nahi hai! "
+        "Tum seedha text, photo, video, voice note, audio, sticker ya file yahan bhej sakte ho — "
+        "sab seedha admin team tak pahunch jayega! 🚀"
     )
     if is_admin(user.id):
         text += (

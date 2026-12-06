@@ -58,7 +58,8 @@ async def test_membership_scenarios_join_verify_leave_rejoin(db_env, fake_bot, m
     state[-100222] = "member"
     u_verify = make_update(user_id, callback_data="verify_join")
     await start.verify_callback(u_verify, ctx)
-    u_verify.callback_query.answer.assert_awaited_once_with("✅ Membership verified!")
+    u_verify.callback_query.answer.assert_awaited_once()
+    assert "Verification ho gaya" in u_verify.callback_query.answer.call_args.args[0]
     assert await crud.get_user(user_id) is not None
     fake_bot.send_message.assert_awaited()
 
@@ -79,7 +80,9 @@ async def test_membership_scenarios_join_verify_leave_rejoin(db_env, fake_bot, m
     u_admin = make_update(user_id, text="/admin help me")
     ctx_admin = make_context(fake_bot, args=["help", "me"])
     await user_messages.admin_command(u_admin, ctx_admin)
-    assert "Access Restricted" in u_admin.message.reply_text.call_args.args[0]
+    prompt_msg = u_admin.message.reply_text.call_args.args[0]
+    assert "pehle join" in prompt_msg.lower()
+    assert "❌" in prompt_msg and "✅" in prompt_msg
 
     # 6. User rejoins A, then leaves Channel B (detected after cache TTL expires)
     state[-100111] = "member"
@@ -111,7 +114,7 @@ async def test_membership_scenarios_join_verify_leave_rejoin(db_env, fake_bot, m
 
     u_msg2 = make_update(user_id, text="now it works")
     await user_messages.relay_user_content(u_msg2, make_context(fake_bot))
-    assert "sent to our support team" in u_msg2.message.reply_text.call_args.args[0]
+    assert "admin team tak pahunch gaya" in u_msg2.message.reply_text.call_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -140,7 +143,7 @@ async def test_admin_exempt_from_force_join(db_env, fake_bot):
     ctx = make_context(fake_bot)
     u_start = make_update(999, text="/start", username="owner")
     await start.start(u_start, ctx)
-    assert "Welcome" in u_start.message.reply_text.call_args.args[0]
+    assert "Swagat hai" in u_start.message.reply_text.call_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -188,6 +191,13 @@ async def test_join_request_allows_access_and_respects_subsequent_leave_or_kick(
     assert not res.is_allowed
     assert [c["chat_id"] for c in res.unjoined_chats] == [-100222]
 
+    # /start shows ⏳ for Channel A (requested) and ❌ for Channel B (missing)
+    u_partial = make_update(user_id, text="/start")
+    await start.start(u_partial, ctx)
+    partial_text = u_partial.message.reply_text.call_args.args[0]
+    assert "⏳" in partial_text and "Channel A" in partial_text
+    assert "❌" in partial_text and "Channel B" in partial_text
+
     # 3. User sends join request for Channel B -> allowed even while getChatMember returns "left"
     cjr_b = SimpleNamespace(
         chat_join_request=SimpleNamespace(
@@ -205,7 +215,7 @@ async def test_join_request_allows_access_and_respects_subsequent_leave_or_kick(
     # 4. /start grants access
     u_start = make_update(user_id, text="/start")
     await start.start(u_start, ctx)
-    assert "Welcome" in u_start.message.reply_text.call_args.args[0]
+    assert "Swagat hai" in u_start.message.reply_text.call_args.args[0]
 
     # 5. Admin approves user in Channel A, then user leaves Channel A -> access revoked
     await handle_chat_member_update(

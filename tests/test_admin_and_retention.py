@@ -19,12 +19,12 @@ async def test_admin_commands_and_authorization(db_env, fake_bot):
     # Non-admin rejected on command and callback
     u_non_admin = make_update(401, text="/stats")
     await admin_commands.stats_command(u_non_admin, make_context(fake_bot))
-    assert "administrators only" in u_non_admin.message.reply_text.call_args.args[0].lower()
+    assert "admins ke liye" in u_non_admin.message.reply_text.call_args.args[0].lower()
 
     u_non_admin_cb = make_update(401, callback_data="broadcast_confirm:1")
     await admin_commands.broadcast_confirm_callback(u_non_admin_cb, make_context(fake_bot))
     u_non_admin_cb.callback_query.answer.assert_awaited_once()
-    assert "Administrators only" in u_non_admin_cb.callback_query.answer.call_args.args[0]
+    assert "admins ke liye" in u_non_admin_cb.callback_query.answer.call_args.args[0].lower()
 
     # /users and /stats
     u_users = make_update(999, text="/users")

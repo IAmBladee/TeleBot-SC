@@ -11,6 +11,7 @@ Centralizes:
 
 from __future__ import annotations
 
+import html
 import logging
 from functools import wraps
 
@@ -26,10 +27,39 @@ from bot.services.membership import build_join_keyboard, verify_membership
 logger = logging.getLogger(__name__)
 
 FORCE_JOIN_TEXT = (
-    "🔒 <b>Access Restricted</b>\n\n"
-    "To use this bot, please join (or send a join request to) all required group(s)/channel(s) below.\n"
-    "Once done, tap <b>Verify</b>."
+    "🔒 <b>Arre bhai, pehle join toh kar! 😅</b>\n\n"
+    "Bot use karne ke liye neeche diye gaye sabhi channels join karna (ya join request bhejna) zaroori hai.\n"
+    "Join/request karne ke baad <b>Verify</b> dabao! 👇"
 )
+
+
+def build_force_join_text(channel_statuses: list[dict] | None = None) -> str:
+    if not channel_statuses:
+        return FORCE_JOIN_TEXT
+
+    lines = [
+        "🔒 <b>Arre bhai, pehle join toh kar! 😅</b>",
+        "",
+        "Bot se baat karne ke liye saare required channels join (ya join request) hona zaroori hai:",
+        "",
+    ]
+    for item in channel_statuses:
+        title = html.escape(str(item["chat"].get("title", "Channel")))
+        state = item.get("state")
+        if state == "joined":
+            lines.append(f"✅ <b>{title}</b> — Joined")
+        elif state == "requested":
+            if config.ALLOW_JOIN_REQUESTS:
+                lines.append(f"⏳ <b>{title}</b> — Request bheji hui hai")
+            else:
+                lines.append(f"⏳ <b>{title}</b> — Request bheji hai (admin approval pending)")
+        elif state == "error":
+            lines.append(f"⚠️ <b>{title}</b> — Abhi check nahi ho paaya")
+        else:
+            lines.append(f"❌ <b>{title}</b> — Abhi join nahi kiya")
+
+    lines.extend(["", "Join ya request bhejne ke baad neeche <b>Verify</b> dabao! 👇"])
+    return "\n".join(lines)
 
 
 def is_admin(user_id: int | None) -> bool:
@@ -44,9 +74,9 @@ def admin_only(func):
         user = update.effective_user
         if not is_admin(user.id if user else None):
             if update.callback_query is not None:
-                await update.callback_query.answer("⛔ Administrators only.", show_alert=True)
+                await update.callback_query.answer("⛔ Sirf admins ke liye hai bhai.", show_alert=True)
             elif update.message is not None:
-                await update.message.reply_text("⛔ This command is for administrators only.")
+                await update.message.reply_text("⛔ Yeh command sirf admins ke liye hai bhai.")
             return
         return await func(update, context, *args, **kwargs)
 
@@ -82,14 +112,14 @@ async def ensure_user_access(
     except Exception as exc:
         logger.warning("DB unavailable during maintenance check: %s", config.sanitize_secrets(str(exc)))
         if query is not None:
-            await query.answer("⚠️ Service temporarily unavailable. Please try again.", show_alert=True)
+            await query.answer("⚠️ Server abhi busy hai bhai, thodi der mein try karo!", show_alert=True)
         elif message is not None:
-            await message.reply_text("⚠️ Service is temporarily unavailable. Please try again shortly.")
+            await message.reply_text("⚠️ Server abhi thoda busy hai bhai, thodi der baad try karo!")
         return False
 
     if maintenance_on:
         if query is not None:
-            await query.answer("🛠️ Bot is currently under maintenance. Try again later.", show_alert=True)
+            await query.answer("🛠️ Bot abhi maintenance mein hai bhai, thodi der baad try karo!", show_alert=True)
         elif message is not None:
             await message.reply_text(maintenance_msg, parse_mode=ParseMode.HTML)
         return False
@@ -100,17 +130,17 @@ async def ensure_user_access(
     except Exception as exc:
         logger.warning("DB unavailable during ban check: %s", config.sanitize_secrets(str(exc)))
         if query is not None:
-            await query.answer("⚠️ Service temporarily unavailable. Please try again.", show_alert=True)
+            await query.answer("⚠️ Server abhi busy hai bhai, thodi der mein try karo!", show_alert=True)
         elif message is not None:
-            await message.reply_text("⚠️ Service is temporarily unavailable. Please try again shortly.")
+            await message.reply_text("⚠️ Server abhi thoda busy hai bhai, thodi der baad try karo!")
         return False
 
     if banned:
         if not silent_if_banned:
             if query is not None:
-                await query.answer("🚫 You do not have access to this bot.", show_alert=True)
+                await query.answer("🚫 Sorry bhai, tum is bot se banned ho.", show_alert=True)
             elif message is not None:
-                await message.reply_text("🚫 You do not have access to this bot.")
+                await message.reply_text("🚫 Sorry bhai, tum is bot se banned ho.")
         return False
 
     # 3. Continuous membership verification
@@ -124,15 +154,20 @@ async def ensure_user_access(
 
     if check.unjoined_chats:
         keyboard = build_join_keyboard(check.unjoined_chats)
+        prompt_text = build_force_join_text(check.channel_statuses)
         if query is not None:
-            await query.answer("⚠️ You haven't joined all required chats yet.", show_alert=True)
+            await query.answer("⚠️ Arre bhai, pehle baaki channel bhi join/request toh kar!", show_alert=True)
             try:
-                await query.edit_message_reply_markup(reply_markup=keyboard)
+                await query.edit_message_text(
+                    prompt_text,
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.HTML,
+                )
             except BadRequest:
                 pass
         elif message is not None:
             await message.reply_text(
-                FORCE_JOIN_TEXT,
+                prompt_text,
                 reply_markup=keyboard,
                 parse_mode=ParseMode.HTML,
             )
@@ -140,7 +175,7 @@ async def ensure_user_access(
 
     # Temporary Telegram API failure — fail closed without falsely marking user as left
     err_text = check.error_message or (
-        "⚠️ Unable to verify membership right now. Please try again in a moment."
+        "⚠️ Telegram se abhi verify nahi ho pa raha bhai, ek minute baad phir try karo!"
     )
     if query is not None:
         await query.answer(err_text[:200], show_alert=True)

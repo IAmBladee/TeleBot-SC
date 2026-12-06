@@ -39,6 +39,7 @@ _membership_cache: dict[tuple[int, str], tuple[bool, str, float]] = {}
 class MembershipCheckResult:
     is_allowed: bool
     unjoined_chats: list[dict] = field(default_factory=list)
+    channel_statuses: list[dict] = field(default_factory=list)
     api_unavailable: bool = False
     error_message: str | None = None
 
@@ -278,6 +279,7 @@ async def verify_membership(
     results = await asyncio.gather(*(_check_one(chat) for chat in chats))
 
     unjoined: list[dict] = []
+    channel_statuses: list[dict] = []
     api_unavailable = False
     any_api_success = False
     db_updates: list[dict] = []
@@ -287,11 +289,8 @@ async def verify_membership(
         existing_row = db_map.get(chat_key)
         cached_entry = _membership_cache.get((user_id, chat_key))
         has_pending_request = bool(
-            config.ALLOW_JOIN_REQUESTS
-            and (
-                (existing_row is not None and existing_row.status == JOIN_REQUESTED_STATUS)
-                or (cached_entry is not None and cached_entry[1] == JOIN_REQUESTED_STATUS)
-            )
+            (existing_row is not None and existing_row.status == JOIN_REQUESTED_STATUS)
+            or (cached_entry is not None and cached_entry[1] == JOIN_REQUESTED_STATUS)
         )
 
         if exc is None and member is not None:
@@ -299,7 +298,11 @@ async def verify_membership(
             is_member, status = is_valid_member_status(member)
 
             if not is_member and status == "left" and has_pending_request:
-                _membership_cache[(user_id, chat_key)] = (True, JOIN_REQUESTED_STATUS, time.monotonic())
+                _membership_cache[(user_id, chat_key)] = (
+                    bool(config.ALLOW_JOIN_REQUESTS),
+                    JOIN_REQUESTED_STATUS,
+                    time.monotonic(),
+                )
                 db_updates.append(
                     {
                         "user_id": user_id,
@@ -309,6 +312,9 @@ async def verify_membership(
                         "verified_at": now_dt,
                     }
                 )
+                channel_statuses.append({"chat": chat, "state": "requested"})
+                if not config.ALLOW_JOIN_REQUESTS:
+                    unjoined.append(chat)
                 continue
 
             _membership_cache[(user_id, chat_key)] = (is_member, status, time.monotonic())
@@ -321,7 +327,10 @@ async def verify_membership(
                     "verified_at": now_dt,
                 }
             )
-            if not is_member:
+            if is_member:
+                channel_statuses.append({"chat": chat, "state": "joined"})
+            else:
+                channel_statuses.append({"chat": chat, "state": "missing"})
                 unjoined.append(chat)
             continue
 
@@ -329,7 +338,14 @@ async def verify_membership(
             if _is_non_member_bad_request(exc):
                 any_api_success = True
                 if has_pending_request:
-                    _membership_cache[(user_id, chat_key)] = (True, JOIN_REQUESTED_STATUS, time.monotonic())
+                    _membership_cache[(user_id, chat_key)] = (
+                        bool(config.ALLOW_JOIN_REQUESTS),
+                        JOIN_REQUESTED_STATUS,
+                        time.monotonic(),
+                    )
+                    channel_statuses.append({"chat": chat, "state": "requested"})
+                    if not config.ALLOW_JOIN_REQUESTS:
+                        unjoined.append(chat)
                     continue
                 _membership_cache[(user_id, chat_key)] = (False, "left", time.monotonic())
                 db_updates.append(
@@ -341,9 +357,11 @@ async def verify_membership(
                         "verified_at": now_dt,
                     }
                 )
+                channel_statuses.append({"chat": chat, "state": "missing"})
                 unjoined.append(chat)
             else:
                 api_unavailable = True
+                channel_statuses.append({"chat": chat, "state": "error"})
                 await monitor.report(
                     Severity.CRITICAL,
                     component="Membership Verification",
@@ -357,6 +375,7 @@ async def verify_membership(
                 )
         elif isinstance(exc, Forbidden):
             api_unavailable = True
+            channel_statuses.append({"chat": chat, "state": "error"})
             await monitor.report(
                 Severity.CRITICAL,
                 component="Membership Verification",
@@ -370,6 +389,7 @@ async def verify_membership(
             )
         elif isinstance(exc, (TimedOut, NetworkError, RetryAfter)):
             api_unavailable = True
+            channel_statuses.append({"chat": chat, "state": "error"})
             await monitor.report(
                 Severity.WARNING,
                 component="Telegram API",
@@ -383,6 +403,7 @@ async def verify_membership(
             )
         elif isinstance(exc, TelegramError):
             api_unavailable = True
+            channel_statuses.append({"chat": chat, "state": "error"})
             await monitor.report(
                 Severity.WARNING,
                 component="Membership Verification",
@@ -416,6 +437,7 @@ async def verify_membership(
         return MembershipCheckResult(
             is_allowed=False,
             unjoined_chats=unjoined,
+            channel_statuses=channel_statuses,
             api_unavailable=api_unavailable,
         )
 
@@ -423,14 +445,15 @@ async def verify_membership(
         return MembershipCheckResult(
             is_allowed=False,
             unjoined_chats=[],
+            channel_statuses=channel_statuses,
             api_unavailable=True,
             error_message=(
-                "⚠️ Unable to verify your channel membership right now due to a temporary "
-                "Telegram connection issue. Please try again in a moment."
+                "⚠️ Telegram abhi thoda slow/unavailable lag raha hai bhai — membership check nahi ho paayi. "
+                "Thodi der baad dobara try karo!"
             ),
         )
 
-    return MembershipCheckResult(is_allowed=True)
+    return MembershipCheckResult(is_allowed=True, channel_statuses=channel_statuses)
 
 
 def build_join_keyboard(unjoined_chats: list[dict]) -> InlineKeyboardMarkup:

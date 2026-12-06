@@ -74,7 +74,7 @@ async def _relay_to_admins(
         return
 
     if not config.ADMIN_IDS:
-        await message.reply_text("⚠️ No administrators are configured for this bot yet.")
+        await message.reply_text("⚠️ Abhi koi admin configured nahi hai bhai.")
         return
 
     # Enforce maintenance mode, ban status, and continuous channel membership
@@ -91,16 +91,16 @@ async def _relay_to_admins(
         registered = await crud.is_user_registered(user.id)
     except Exception as exc:
         logger.warning("DB unavailable fetching user %s: %s", user.id, config.sanitize_secrets(str(exc)))
-        await message.reply_text("⚠️ Service is temporarily unavailable. Please try again shortly.")
+        await message.reply_text("⚠️ Server abhi busy hai bhai, thodi der mein phir try karo!")
         return
 
     if not registered:
-        await message.reply_text("Please send /start first to register and verify your membership.")
+        await message.reply_text("Arre bhai, pehle /start dabao aur channel join verify kar lo! 😉")
         return
 
     if is_rate_limited(user.id):
         await message.reply_text(
-            "⚠️ You are sending messages too quickly. Please wait before sending more messages."
+            "⚠️ Arre thoda break le bhai! Bahut fast message bhej rahe ho, kuch seconds ruk ke try karo. 😅"
         )
         return
 
@@ -168,7 +168,7 @@ async def _relay_to_admins(
 
     if not mappings_to_save:
         await message.reply_text(
-            "⚠️ Unable to reach support administrators right now. Please try again later."
+            "⚠️ Abhi admin team tak message nahi pahunch pa raha bhai, thodi der baad try karna!"
         )
         return
 
@@ -193,7 +193,7 @@ async def _relay_to_admins(
 
     # Reply to user, persist mapping/log, and notify LOG_GROUP_ID concurrently
     await asyncio.gather(
-        message.reply_text("✅ Your message has been sent to our support team."),
+        message.reply_text("✅ Bhej diya bhai! Tumhara message admin team tak pahunch gaya hai — jaldi reply aayega. 🚀"),
         _persist(),
         log_event(
             context.bot,
@@ -210,7 +210,7 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     text = message.text.split(None, 1)[1].strip() if message.text and len(message.text.split(None, 1)) > 1 else ""
     if not text:
-        await message.reply_text("Usage: /admin <your message>\nExample: /admin Hello Admin")
+        await message.reply_text("Aise likho bhai: /admin <tumhara message>\nExample: /admin Hello Admin")
         return
     await _relay_to_admins(update, context, override_text=text)
 

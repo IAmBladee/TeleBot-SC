@@ -21,7 +21,7 @@ async def test_support_text_photo_document_and_restart_reply(db_env, fake_bot):
     # 1. Text message via /admin
     u_text = make_update(user_id, text="/admin Need help with my account")
     await user_messages.admin_command(u_text, make_context(fake_bot, args=["Need", "help", "with", "my", "account"]))
-    assert "sent to our support team" in u_text.message.reply_text.call_args.args[0]
+    assert "admin team tak pahunch gaya" in u_text.message.reply_text.call_args.args[0]
 
     # 2. Photo message
     photo_msg = make_message(
